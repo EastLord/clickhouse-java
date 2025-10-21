@@ -63,6 +63,12 @@ cteUnboundCol
 
 alterStmt
     : ALTER TABLE tableIdentifier clusterClause? alterTableClause (COMMA alterTableClause)* # AlterTableStmt
+    | ALTER NAMED COLLECTION identifier clusterClause? namedCollectionAlterClause (COMMA namedCollectionAlterClause)* # AlterNamedCollectionStmt
+    ;
+
+namedCollectionAlterClause
+    : SET namedCollectionAssignments  # AlterNamedCollectionSet
+    | DELETE identifier (COMMA identifier)* # AlterNamedCollectionDelete
     ;
 
 alterTableClause
@@ -162,6 +168,15 @@ createStmt
     | CREATE (ROW)? POLICY (IF NOT EXISTS | OR REPLACE)? identifier clusterClause? ON tableIdentifier
         (IN identifier)? (AS (PERMISSIVE | RESTRICTIVE))? (FOR SELECT)? USING columnExpr
         (TO identifier | ALL | ALL EXCEPT identifier)? # CreatePolicyStmt
+    | CREATE NAMED COLLECTION (IF NOT EXISTS)? identifier clusterClause? AS namedCollectionAssignments # CreateNamedCollectionStmt
+    ;
+
+namedCollectionAssignments
+    : namedCollectionAssignment (COMMA namedCollectionAssignment)*
+    ;
+
+namedCollectionAssignment
+    : identifier EQ_SINGLE literal
     ;
 
 userIdentifier
@@ -343,6 +358,7 @@ dropStmt
     | (DETACH | DROP) (DICTIONARY | TEMPORARY? TABLE | VIEW | ROLE | USER) (IF EXISTS)? tableIdentifier clusterClause? (
         NO DELAY
     )? # DropTableStmt
+    | DROP NAMED COLLECTION (IF EXISTS)? identifier clusterClause? # DropNamedCollectionStmt
     ;
 
 // EXISTS statement
@@ -396,7 +412,13 @@ killStmt
 // OPTIMIZE statement
 
 optimizeStmt
-    : OPTIMIZE TABLE tableIdentifier clusterClause? partitionClause? FINAL? DEDUPLICATE?
+    : OPTIMIZE TABLE tableIdentifier clusterClause? partitionClause? FINAL? (DEDUPLICATE (BY dedupByClause)?)?
+    ;
+
+dedupByClause
+    : ASTERISK
+    | columnExprList
+    | COLUMNS LPAREN STRING_LITERAL RPAREN (EXCEPT LPAREN columnExprList RPAREN)?
     ;
 
 // RENAME statement
@@ -425,7 +447,7 @@ selectStmtWithParens
 selectStmt
     : withClause? SELECT DISTINCT? topClause? columnExprList fromClause? arrayJoinClause? windowClause? prewhereClause? whereClause? groupByClause? (
         WITH (CUBE | ROLLUP)
-    )? (WITH TOTALS)? havingClause? orderByClause? limitByClause? limitClause? settingsClause?
+    )? (WITH TOTALS)? havingClause? orderByClause? limitByClause? limitClause? qualifyClause? settingsClause?
     ;
 
 withClause
@@ -464,7 +486,16 @@ whereClause
     ;
 
 groupByClause
-    : GROUP BY ((CUBE | ROLLUP) LPAREN columnExprList RPAREN | columnExprList)
+    : GROUP BY ((CUBE | ROLLUP) LPAREN columnExprList RPAREN | GROUPING SETS LPAREN groupingSetsList RPAREN | columnExprList)
+    ;
+
+groupingSetsList
+    : groupingSetsItem (COMMA groupingSetsItem)*
+    ;
+
+groupingSetsItem
+    : LPAREN columnExprList? RPAREN
+    | columnExpr
     ;
 
 havingClause
@@ -472,7 +503,7 @@ havingClause
     ;
 
 orderByClause
-    : ORDER BY orderExprList
+    : ORDER BY orderExprList interpolateClause?
     ;
 
 projectionOrderByClause
@@ -485,6 +516,19 @@ limitByClause
 
 limitClause
     : LIMIT limitExpr (WITH TIES)?
+    | offsetClause? fetchClause
+    ;
+
+offsetClause
+    : OFFSET columnExpr (ROW | ROWS)?
+    ;
+
+fetchClause
+    : FETCH (FIRST | NEXT) columnExpr? (ROW | ROWS)? (ONLY | WITH TIES)
+    ;
+
+qualifyClause
+    : QUALIFY columnExpr
     ;
 
 settingsClause
@@ -531,7 +575,15 @@ orderExprList
     ;
 
 orderExpr
-    : columnExpr (ASCENDING | DESCENDING | DESC)? (NULLS (FIRST | LAST))? (COLLATE STRING_LITERAL)?
+    : columnExpr (ASCENDING | DESCENDING | DESC)? (NULLS (FIRST | LAST))? (COLLATE STRING_LITERAL)? withFillClause?
+    ;
+
+withFillClause
+    : WITH FILL (FROM columnExpr)? (TO columnExpr)? (STEP columnExpr)?
+    ;
+
+interpolateClause
+    : INTERPOLATE LPAREN columnExpr AS columnExpr (COMMA columnExpr AS columnExpr)* RPAREN
     ;
 
 ratioExpr
@@ -883,10 +935,35 @@ columnExprList
     ;
 
 columnsExpr
-    : (tableIdentifier DOT)? ASTERISK # ColumnsExprAsterisk
+    : (tableIdentifier DOT)? ASTERISK columnTransformerList? # ColumnsExprAsterisk
+    | COLUMNS LPAREN (STRING_LITERAL | columnExprList) RPAREN columnTransformerList? # ColumnsExprColumns
     | LPAREN selectUnionStmt RPAREN   # ColumnsExprSubquery
     // NOTE: asterisk and subquery goes before |columnExpr| so that we can mark them as multi-column expressions.
     | columnExpr # ColumnsExprColumn
+    ;
+
+columnTransformerList
+    : columnTransformer+
+    ;
+
+columnTransformer
+    : exceptTransformer
+    | replaceTransformer
+    | applyTransformer
+    ;
+
+exceptTransformer
+    : EXCEPT STRICT? LPAREN nestedIdentifier (COMMA nestedIdentifier)* RPAREN
+    | EXCEPT STRICT? nestedIdentifier (COMMA nestedIdentifier)*
+    ;
+
+replaceTransformer
+    : REPLACE STRICT? LPAREN columnExpr AS identifier (COMMA columnExpr AS identifier)* RPAREN
+    ;
+
+applyTransformer
+    : APPLY LPAREN identifier RPAREN
+    | APPLY identifier
     ;
 
 columnExpr
@@ -899,9 +976,9 @@ columnExpr
     | SUBSTRING LPAREN columnExpr FROM columnExpr (FOR columnExpr)? RPAREN               # ColumnExprSubstring
     | TIMESTAMP STRING_LITERAL                                                           # ColumnExprTimestamp
     | TRIM LPAREN (BOTH | LEADING | TRAILING) STRING_LITERAL FROM columnExpr RPAREN      # ColumnExprTrim
-    | identifier (LPAREN columnExprList? RPAREN) OVER LPAREN windowExpr RPAREN           # ColumnExprWinFunction
-    | identifier (LPAREN columnExprList? RPAREN) OVER identifier                         # ColumnExprWinFunctionTarget
-    | identifier (LPAREN columnExprList? RPAREN)? LPAREN DISTINCT? columnArgList? RPAREN # ColumnExprFunction
+    | identifier (LPAREN columnExprList? RPAREN) nullsModifier? OVER LPAREN windowExpr RPAREN           # ColumnExprWinFunction
+    | identifier (LPAREN columnExprList? RPAREN) nullsModifier? OVER identifier                         # ColumnExprWinFunctionTarget
+    | identifier (LPAREN columnExprList? RPAREN)? LPAREN DISTINCT? columnArgList? RPAREN nullsModifier? # ColumnExprFunction
     | literal                                                                            # ColumnExprLiteral
 
     // FIXME(ilezhankin): this part looks very ugly, maybe there is another way to express it
@@ -959,6 +1036,11 @@ columnArgExpr
 
 columnLambdaExpr
     : (LPAREN identifier (COMMA identifier)* RPAREN | identifier (COMMA identifier)*) ARROW columnExpr
+    ;
+
+nullsModifier
+    : RESPECT NULLS
+    | IGNORE NULLS
     ;
 
 columnIdentifier
@@ -1223,6 +1305,50 @@ keyword
     | WHERE
     | WINDOW
     | WITH
+    | QUALIFY
+    | INTERPOLATE
+    | GROUPING
+    | SETS
+    | FETCH
+    | NEXT
+    | STRICT
+    | RESPECT
+    | COLLECTION
+    | ARBITRARY
+    | RESOURCE
+    | WORKLOAD
+    | TRANSACTION
+    | ADMIN
+    | MANAGEMENT
+    | SECURITY
+    | ALLOW
+    | UNDROP
+    | PROFILES
+    | QUOTAS
+    | POLICIES
+    | FILESYSTEM
+    | CACHES
+    | SECRETS
+    | COMPILED
+    | CONNECTIONS
+    | DNS
+    | MMAP
+    | PAGE
+    | UNCOMPRESSED
+    | JEMALLOC
+    | LISTEN
+    | REDUCE
+    | BLOCKING
+    | READINESS
+    | ASYNCHRONOUS
+    | CONFIG
+    | MODEL
+    | PULLING
+    | FAILPOINT
+    | FUZZER
+    | THREAD
+    | RESTORE
+    | ONLY
     ;
 
 keywordForAlias
